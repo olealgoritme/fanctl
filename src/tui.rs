@@ -246,7 +246,7 @@ impl App {
             })
             .collect();
         // identify: 4 s at 100 %, 4 s at 30 %, then back.
-        if let Some((i, t0, back)) = self.identify {
+        if let Some((i, t0, _)) = self.identify {
             let s = t0.elapsed().as_secs_f64();
             if s >= 8.0 {
                 self.end_identify();
