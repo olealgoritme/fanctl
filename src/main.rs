@@ -409,6 +409,45 @@ fn find<'a>(inv: &'a Inv, gpu: &'a Option<Inv>, id: &str) -> Option<(&'a Inv, us
     at(inv).or_else(|| gpu.as_ref().and_then(at))
 }
 
+/// The ids a `set` / `auto` request to the service means. A service whose config names no GPU
+/// has not loaded them: `load` does that for requests that reach them, `all` included.
+fn ids_for(inv: &Inv, gpu: &mut Option<Inv>, spec: &str, load: impl FnOnce() -> Inv) -> Vec<String> {
+    let of = |v: &Inv| v.select(spec).into_iter().map(|i| v.controls[i].id.clone()).collect::<Vec<_>>();
+    let mut ids = of(inv);
+    if inv.gpus.is_empty() && (spec == "all" || spec.starts_with("nvidia")) {
+        let g = gpu.get_or_insert_with(load);
+        // `all` in the GPU scan would repeat the motherboard and hub fans.
+        ids.extend(of(g).into_iter().filter(|id| id.starts_with("nvidia")));
+        ids.dedup();
+    }
+    ids
+}
+
+#[cfg(test)]
+mod request_tests {
+    use super::*;
+
+    fn inv(ids: &[&str]) -> Inv {
+        let controls = ids.iter().map(|id| Control { id: id.to_string(), what: String::new(), kind: Kind::Hub { hub: 0, ch: 1 } }).collect();
+        Inv { chips: Vec::new(), hubs: Vec::new(), nvml: None, gpus: Vec::new(), vram: Vec::new(), controls, sensors: Vec::new() }
+    }
+
+    #[test]
+    fn all_reaches_gpu_fans_the_service_has_not_loaded() {
+        let main = inv(&["lianli/fan1"]);
+        let mut gpu = None;
+        let ids = ids_for(&main, &mut gpu, "all", || inv(&["lianli/fan1", "nvidia0/fan0"]));
+        assert_eq!(ids, ["lianli/fan1", "nvidia0/fan0"]);
+    }
+
+    #[test]
+    fn other_requests_do_not_load_the_gpu() {
+        let main = inv(&["lianli/fan1"]);
+        let mut gpu = None;
+        assert_eq!(ids_for(&main, &mut gpu, "lianli/*", || unreachable!()), ["lianli/fan1"]);
+    }
+}
+
 /// `fanctl set` / `auto` while the service runs: it owns the fans, so it makes the change.
 fn via_service(cmd: &str) -> i32 {
     match ctl::send(cmd) {
@@ -579,11 +618,7 @@ fn run(inv: &Inv, path: &str, gpus: bool, vram: bool) -> i32 {
                         [c, s, ..] => (*c, *s),
                         _ => return "error usage: set <control> <pct> | auto <control>".into(),
                     };
-                    let mut ids: Vec<String> = inv.select(spec).into_iter().map(|i| inv.controls[i].id.clone()).collect();
-                    if ids.is_empty() && spec.starts_with("nvidia") && inv.gpus.is_empty() {
-                        let g = gpu.get_or_insert_with(|| Inv::scan_with(true, false));
-                        ids = g.select(spec).into_iter().map(|i| g.controls[i].id.clone()).collect();
-                    }
+                    let ids = ids_for(inv, &mut gpu, spec, || Inv::scan_with(true, false));
                     if ids.is_empty() {
                         return format!("error no control '{spec}'");
                     }
