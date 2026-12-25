@@ -121,6 +121,8 @@ impl Sender {
 struct App {
     inv: Inv,
     sel: usize,
+    /// The selected control: stays listed, and selected, when it stops or other rows change.
+    keep: Option<usize>,
     all: bool,
     rows: Vec<Row>,
     rpms: Vec<Option<[u32; 4]>>,
@@ -179,6 +181,7 @@ impl App {
     }
 
     fn refresh(&mut self) {
+        self.keep = self.visible().get(self.sel).copied();
         self.rpms = self.inv.hub_rpms();
         self.hw = (0..self.inv.controls.len())
             .map(|i| {
@@ -245,6 +248,9 @@ impl App {
                 Some((id, (d, w.next() == Some("manual"))))
             })
             .collect();
+        if let Some(row) = self.visible().iter().position(|&i| Some(i) == self.keep) {
+            self.sel = row;
+        }
         // identify: 4 s at 100 %, 4 s at 30 %, then back.
         if let Some((i, t0, _)) = self.identify {
             let s = t0.elapsed().as_secs_f64();
@@ -275,8 +281,15 @@ impl App {
 
     fn visible(&self) -> Vec<usize> {
         (0..self.inv.controls.len())
-            .filter(|&i| self.all || self.rpm(i) != Some(0.0))
+            .filter(|&i| self.all || self.rpm(i) != Some(0.0) || self.keep == Some(i))
             .collect()
+    }
+
+    /// Move the selection to `row` of the list as shown now.
+    fn select_row(&mut self, row: usize) {
+        self.keep = self.visible().get(row).copied();
+        // A stopped fan that was only listed for being selected leaves the list now.
+        self.sel = self.visible().iter().position(|&i| Some(i) == self.keep).unwrap_or(0);
     }
 
     fn rpm(&self, i: usize) -> Option<f64> {
@@ -456,8 +469,8 @@ impl App {
         match code {
             KeyCode::Char('q') | KeyCode::Esc => return false,
             KeyCode::Char('c') if m.contains(KeyModifiers::CONTROL) => return false,
-            KeyCode::Up | KeyCode::Char('k') => self.sel = self.sel.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => self.sel = (self.sel + 1).min(n.saturating_sub(1)),
+            KeyCode::Up | KeyCode::Char('k') => self.select_row(self.sel.saturating_sub(1)),
+            KeyCode::Down | KeyCode::Char('j') => self.select_row((self.sel + 1).min(n.saturating_sub(1))),
             KeyCode::Left | KeyCode::Char('-') => self.set_sel((cur / 5.0).round() * 5.0 - 5.0),
             KeyCode::Right | KeyCode::Char('+') => self.set_sel((cur / 5.0).round() * 5.0 + 5.0),
             KeyCode::Char('f') => self.set_sel(100.0),
@@ -511,6 +524,7 @@ impl App {
             KeyCode::Char('h') => {
                 self.all = !self.all;
                 self.sel = 0;
+                self.keep = None;
             }
             _ => {}
         }
@@ -746,6 +760,7 @@ pub fn run(inv: Inv) -> std::io::Result<()> {
     let mut app = App {
         inv,
         sel: 0,
+        keep: None,
         all: false,
         rows: Vec::new(),
         rpms: Vec::new(),
@@ -797,6 +812,7 @@ mod tests {
         App {
             inv,
             sel: 0,
+            keep: None,
             all: false,
             rows: Vec::new(),
             rpms: Vec::new(),
@@ -816,6 +832,40 @@ mod tests {
             sender: None,
             tick: 1,
         }
+    }
+
+    /// Three fans as ordinary files, all spinning.
+    fn three_fans(name: &str) -> (std::path::PathBuf, App) {
+        let dir = std::env::temp_dir().join(format!("fanctl-test-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in 1..=3 {
+            std::fs::write(dir.join(format!("pwm{n}")), "128").unwrap();
+            std::fs::write(dir.join(format!("fan{n}_input")), "900").unwrap();
+        }
+        let chip = crate::hwmon::Chip { id: "nct6799".into(), path: dir.clone(), device: "test".into() };
+        let controls = chip.pwms().into_iter().map(|p| crate::Control { id: p.id.clone(), what: String::new(), kind: Kind::Pwm(p) }).collect();
+        let inv = Inv { chips: Vec::new(), hubs: Vec::new(), nvml: None, gpus: Vec::new(), vram: Vec::new(), controls, sensors: Vec::new() };
+        let mut a = app(inv);
+        a.refresh();
+        (dir, a)
+    }
+
+    #[test]
+    fn selection_follows_its_fan() {
+        let (dir, mut a) = three_fans("selection");
+        a.key(KeyCode::Down, KeyModifiers::NONE);
+        // The selected fan stops: it stays listed and selected.
+        std::fs::write(dir.join("fan2_input"), "0").unwrap();
+        a.refresh();
+        assert_eq!(a.visible()[a.sel], 1);
+        // A fan above it stops: the selection stays on the same fan.
+        std::fs::write(dir.join("fan1_input"), "0").unwrap();
+        a.refresh();
+        assert_eq!(a.visible()[a.sel], 1);
+        // Moving on drops the stopped fan and lands on the next one.
+        a.key(KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!((a.visible(), a.sel), (vec![2], 0));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
