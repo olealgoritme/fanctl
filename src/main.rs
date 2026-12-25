@@ -440,6 +440,49 @@ fn wanted(cfg: &config::Config) -> usize {
     cfg.curve.iter().map(|c| c.controls.len() + c.sensors.len()).sum::<usize>() + cfg.critical.len()
 }
 
+/// The duty a curve asks for now: from its hottest sensor, or `fail_pct` when any sensor it
+/// names is missing or cannot be read (the missing one may be the hot one).
+fn curve_target(inv: &Inv, curve: &config::Curve, sensors: &[&Sensor], fail_pct: f64) -> f64 {
+    let t = sensors.iter().map(|s| inv.temp(s)).try_fold(f64::MIN, |m, t| t.map(|t| m.max(t)));
+    match t {
+        Some(t) if !sensors.is_empty() && sensors.len() == curve.sensors.len() => curve.duty(t),
+        _ => fail_pct,
+    }
+}
+
+/// Whether any critical limit holds. A sensor that is missing or cannot be read counts.
+fn is_critical(inv: &Inv, limits: &[(Option<&Sensor>, f64)]) -> bool {
+    limits.iter().any(|(s, above)| s.and_then(|s| inv.temp(s)).map_or(true, |t| t > *above))
+}
+
+#[cfg(test)]
+mod failsafe_tests {
+    use super::*;
+
+    /// One readable sensor, 'test/temp1', at 40 C.
+    fn inv(name: &str) -> Inv {
+        let file = std::env::temp_dir().join(format!("fanctl-test-{}-{name}", std::process::id()));
+        std::fs::write(&file, "40000").unwrap();
+        let sensors = vec![Sensor { id: "test/temp1".into(), label: None, src: Src::File(file) }];
+        Inv { chips: Vec::new(), hubs: Vec::new(), nvml: None, gpus: Vec::new(), vram: Vec::new(), controls: Vec::new(), sensors }
+    }
+
+    #[test]
+    fn a_missing_curve_sensor_means_fail_pct() {
+        let inv = inv("curve");
+        let cfg: config::Config = toml::from_str("[[curve]]\ncontrols = []\nsensors = [\"test/temp1\", \"gone/temp1\"]\npoints = [[40, 30]]\n").unwrap();
+        let found: Vec<&Sensor> = cfg.curve[0].sensors.iter().filter_map(|s| inv.sensor(s)).collect();
+        assert_eq!(curve_target(&inv, &cfg.curve[0], &found, 100.0), 100.0);
+    }
+
+    #[test]
+    fn a_missing_critical_sensor_is_critical() {
+        let inv = inv("critical");
+        assert!(!is_critical(&inv, &[(inv.sensor("test/temp1"), 90.0)]));
+        assert!(is_critical(&inv, &[(inv.sensor("gone/temp1"), 90.0)]));
+    }
+}
+
 extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
 }
@@ -479,15 +522,15 @@ fn run(inv: &Inv, path: &str, gpus: bool, vram: bool) -> i32 {
         println!("curve '{}': {} controls, {} sensors", c.name, controls.len(), sensors.len());
         live.push(Live { curve: c, controls, sensors, duty: cfg.fail_pct });
     }
-    let crit: Vec<(&Sensor, f64)> = cfg
+    let crit: Vec<(Option<&Sensor>, f64)> = cfg
         .critical
         .iter()
-        .filter_map(|c| match inv.sensor(&c.sensor) {
-            Some(s) => Some((s, c.above)),
-            None => {
-                eprintln!("fanctl: critical: no sensor '{}'", c.sensor);
-                None
+        .map(|c| {
+            let s = inv.sensor(&c.sensor);
+            if s.is_none() {
+                eprintln!("fanctl: critical: no sensor '{}': everything to 100% until it appears", c.sensor);
             }
+            (s, c.above)
         })
         .collect();
     // Manual duties from `fanctl set` / the live view: the curves leave these controls alone
@@ -529,7 +572,7 @@ fn run(inv: &Inv, path: &str, gpus: bool, vram: bool) -> i32 {
                 return RESCAN;
             }
         }
-        let critical = crit.iter().any(|(s, above)| inv.temp(s).map_or(true, |t| t > *above));
+        let critical = is_critical(inv, &crit);
         if critical != was_critical {
             println!("critical {}", if critical { "on: everything to 100%" } else { "off" });
             was_critical = critical;
@@ -548,11 +591,7 @@ fn run(inv: &Inv, path: &str, gpus: bool, vram: bool) -> i32 {
             }
         }
         for (k, l) in live.iter_mut().enumerate() {
-            let t = l.sensors.iter().map(|s| inv.temp(s)).try_fold(f64::MIN, |m, t| t.map(|t| m.max(t)));
-            let target = match t {
-                Some(t) if !l.sensors.is_empty() => l.curve.duty(t),
-                _ => cfg.fail_pct,
-            };
+            let target = curve_target(inv, l.curve, &l.sensors, cfg.fail_pct);
             l.duty = if target >= l.duty { target } else { (l.duty - l.curve.down_per_s * dt).max(target) };
             let want = if critical { 100.0 } else { l.duty };
             let changed = written[k].map_or(true, |w| (w - want).abs() >= 1.0);
