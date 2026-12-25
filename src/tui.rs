@@ -366,7 +366,9 @@ impl App {
 
     fn auto(&mut self, i: usize) -> Result<(), String> {
         // The newer choice: a running identify must not write over it.
-        self.identify.take_if(|x| x.0 == i);
+        if self.identify.map_or(false, |x| x.0 == i) {
+            self.identify = None;
+        }
         // A value still waiting for the keys to settle is dropped: auto is the newer choice.
         if self.pending.map(|(p, _, _)| p) == Some(i) {
             self.pending = None;
@@ -401,7 +403,9 @@ impl App {
                 self.flush(true);
             }
         }
-        self.identify.take_if(|x| x.0 == i);
+        if self.identify.map_or(false, |x| x.0 == i) {
+            self.identify = None;
+        }
         let pct = pct.clamp(0.0, 100.0);
         self.pending = Some((i, pct, Instant::now()));
         self.say(format!("{} → {pct:.0}%", self.inv.controls[i].id), CYAN);
