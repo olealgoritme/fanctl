@@ -370,15 +370,22 @@ fn apply(inv: &Inv, ids: &[usize], f: impl Fn(usize) -> Result<(), String>) -> i
     rc
 }
 
-fn identify(inv: &Inv, i: usize) -> i32 {
+/// `stop`: set by Ctrl-C (or a closed terminal), which ends the test early.
+fn identify(inv: &Inv, i: usize, stop: &AtomicBool) -> i32 {
     let before = inv.before(i, None);
     for (pct, secs) in [(100.0, 5), (30.0, 5)] {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
         if let Err(e) = inv.set(i, pct) {
             eprintln!("{}: {e}", inv.controls[i].id);
             return 1;
         }
         println!("{} at {pct:.0}% for {secs} s (listen / look)", inv.controls[i].id);
         for _ in 0..secs {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
             std::thread::sleep(Duration::from_secs(1));
             let rpms = inv.hub_rpms();
             println!("    {}", f0(inv.rpm(i, &rpms), " rpm"));
@@ -486,6 +493,13 @@ extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
 }
 
+/// Ctrl-C and friends set STOP instead of killing the process, so fans can be put right first.
+fn catch_signals() {
+    for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        unsafe { libc::signal(s, on_signal as libc::sighandler_t) };
+    }
+}
+
 fn run(inv: &Inv, path: &str, gpus: bool, vram: bool) -> i32 {
     let cfg = match config::Config::load(path) {
         Ok(c) => c,
@@ -494,9 +508,7 @@ fn run(inv: &Inv, path: &str, gpus: bool, vram: bool) -> i32 {
             return 2;
         }
     };
-    for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        unsafe { libc::signal(s, on_signal as libc::sighandler_t) };
-    }
+    catch_signals();
     // Resolve every curve once; a missing control or sensor is reported, not fatal.
     struct Live<'a> {
         curve: &'a config::Curve,
@@ -739,7 +751,8 @@ fn main() {
         ["auto", spec] => apply(&inv, &pick(&inv, spec), |i| inv.auto(i)),
         ["identify", spec] => {
             let v = pick(&inv, spec);
-            v.iter().map(|&i| identify(&inv, i)).max().unwrap_or(0)
+            catch_signals();
+            v.iter().take_while(|_| !STOP.load(Ordering::SeqCst)).map(|&i| identify(&inv, i, &STOP)).max().unwrap_or(0)
         }
         ["run"] | ["run", _] => {
             let path = a.get(1).copied().unwrap_or("/etc/fanctl.toml");
@@ -771,6 +784,15 @@ mod identify_tests {
         inv.set(0, 30.0).unwrap();
         inv.restore(0, before).unwrap();
         assert_eq!(fans.enable(1), "5");
+    }
+
+    #[test]
+    fn interrupted_identify_hands_the_fan_back() {
+        let fans = fake::Fans::new("identify-interrupted", &[5]);
+        let started = Instant::now();
+        assert_eq!(identify(&fans.inv(), 0, &AtomicBool::new(true)), 0);
+        assert_eq!(fans.enable(1), "5");
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

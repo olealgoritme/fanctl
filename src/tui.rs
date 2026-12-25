@@ -246,26 +246,30 @@ impl App {
             })
             .collect();
         // identify: 4 s at 100 %, 4 s at 30 %, then back.
-        if let Some((i, t0, back)) = self.identify {
+        if let Some((i, t0, _)) = self.identify {
             let s = t0.elapsed().as_secs_f64();
             if s >= 8.0 {
-                self.identify = None;
-                // A fan the curves ran goes back to them; a manual one to its value.
-                let r = match back {
-                    None => self.auto(i),
-                    Some(Before::Duty(d)) => self.write(i, d),
-                    Some(b) => self.inv.restore(i, b).map(|()| {
-                        self.set.remove(&i);
-                    }),
-                };
-                let id = self.inv.controls[i].id.clone();
-                match r {
-                    Ok(()) => self.say(format!("{id}: back"), GREEN),
-                    Err(e) => self.say(format!("{id}: {e}"), RED),
-                }
+                self.end_identify();
             } else if s >= 4.0 && self.set.get(&i) != Some(&30.0) {
                 let _ = self.write(i, 30.0);
             }
+        }
+    }
+
+    /// Put the fan under test back: after its 8 s, or at once when quitting.
+    fn end_identify(&mut self) {
+        let Some((i, _, back)) = self.identify.take() else { return };
+        let r = match back {
+            None => self.auto(i),
+            Some(Before::Duty(d)) => self.write(i, d),
+            Some(b) => self.inv.restore(i, b).map(|()| {
+                self.set.remove(&i);
+            }),
+        };
+        let id = self.inv.controls[i].id.clone();
+        match r {
+            Ok(()) => self.say(format!("{id}: back"), GREEN),
+            Err(e) => self.say(format!("{id}: {e}"), RED),
         }
     }
 
@@ -361,6 +365,10 @@ impl App {
     }
 
     fn auto(&mut self, i: usize) -> Result<(), String> {
+        // The newer choice: a running identify must not write over it.
+        if self.identify.map_or(false, |x| x.0 == i) {
+            self.identify = None;
+        }
         // A value still waiting for the keys to settle is dropped: auto is the newer choice.
         if self.pending.map(|(p, _, _)| p) == Some(i) {
             self.pending = None;
@@ -394,6 +402,9 @@ impl App {
             if p != i {
                 self.flush(true);
             }
+        }
+        if self.identify.map_or(false, |x| x.0 == i) {
+            self.identify = None;
         }
         let pct = pct.clamp(0.0, 100.0);
         self.pending = Some((i, pct, Instant::now()));
@@ -432,6 +443,7 @@ impl App {
     /// Quitting: the last value is sent, and every request has arrived, before the screen goes.
     fn finish(&mut self) {
         self.flush(true);
+        self.end_identify();
         if let Some(Sender { tx, worker, .. }) = self.sender.take() {
             drop(tx);
             let _ = worker.join();
@@ -804,6 +816,28 @@ mod tests {
             sender: None,
             tick: 1,
         }
+    }
+
+    #[test]
+    fn quitting_during_identify_hands_the_fan_back() {
+        let fans = crate::fake::Fans::new("tui-quit", &[5]);
+        let mut a = app(fans.inv());
+        a.refresh();
+        a.key(KeyCode::Char('i'), KeyModifiers::NONE);
+        assert!(!a.key(KeyCode::Char('q'), KeyModifiers::NONE));
+        a.finish();
+        assert_eq!(fans.enable(1), "5");
+    }
+
+    #[test]
+    fn a_duty_chosen_during_identify_stays() {
+        let fans = crate::fake::Fans::new("tui-choose", &[5]);
+        let mut a = app(fans.inv());
+        a.refresh();
+        a.key(KeyCode::Char('i'), KeyModifiers::NONE);
+        a.key(KeyCode::Char('6'), KeyModifiers::NONE);
+        a.finish();
+        assert_eq!((fans.enable(1), fans.duty(1)), ("1".into(), "153".into()));
     }
 
     #[test]
