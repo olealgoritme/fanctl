@@ -164,6 +164,14 @@ impl Pwm {
         fs::write(&self.path, format!("{}", (pct.clamp(0.0, 100.0) * 2.55).round() as u32))
     }
 
+    /// Put pwmN_enable back to a value read earlier with `mode`.
+    pub fn set_mode(&self, mode: i64) -> std::io::Result<()> {
+        match &self.enable {
+            Some(e) => fs::write(e, mode.to_string()),
+            None => Ok(()),
+        }
+    }
+
     /// Hand the fan back to the chip's own control. Super I/O chips (nct67xx) use 5 for their
     /// SmartFan curve; the generic hwmon value for automatic control is 2.
     pub fn auto(&self) -> std::io::Result<()> {

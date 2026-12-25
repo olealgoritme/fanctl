@@ -7,6 +7,9 @@ mod tui;
 mod usbscan;
 mod vram;
 
+#[cfg(test)]
+mod fake;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -29,6 +32,17 @@ enum Kind {
     Pwm(hwmon::Pwm),
     Hub { hub: usize, ch: u8 },
     Gpu { gpu: usize, fan: u32 },
+}
+
+/// How a control was driven before `identify` touched it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Before {
+    /// Held at this duty.
+    Duty(f64),
+    /// The chip's own control: this pwmN_enable value.
+    Mode(i64),
+    /// The GPU driver's own fan curve.
+    Auto,
 }
 
 struct Control {
@@ -194,6 +208,28 @@ impl Inv {
         }
     }
 
+    /// What `restore` needs to put this control back. `known`: a duty set earlier, for
+    /// controls that do not report one (the hubs; full speed when nothing is known).
+    fn before(&self, i: usize, known: Option<f64>) -> Before {
+        match &self.controls[i].kind {
+            Kind::Pwm(p) => match p.mode() {
+                Some(m) if m != 1 => Before::Mode(m),
+                _ => Before::Duty(known.or_else(|| p.pct()).unwrap_or(100.0)),
+            },
+            Kind::Hub { .. } => Before::Duty(known.unwrap_or(100.0)),
+            // A GPU reports a duty on auto too; only one set by us counts as held.
+            Kind::Gpu { .. } => known.map_or(Before::Auto, Before::Duty),
+        }
+    }
+
+    fn restore(&self, i: usize, b: Before) -> Result<(), String> {
+        match (b, &self.controls[i].kind) {
+            (Before::Duty(d), _) => self.set(i, d),
+            (Before::Mode(m), Kind::Pwm(p)) => p.set_mode(m).map_err(|e| e.to_string()),
+            _ => self.auto(i),
+        }
+    }
+
     fn hub_rpms(&self) -> Vec<Option<[u32; 4]>> {
         self.hubs.iter().map(|h| h.rpms()).collect()
     }
@@ -335,7 +371,7 @@ fn apply(inv: &Inv, ids: &[usize], f: impl Fn(usize) -> Result<(), String>) -> i
 }
 
 fn identify(inv: &Inv, i: usize) -> i32 {
-    let before = inv.pct(i);
+    let before = inv.before(i, None);
     for (pct, secs) in [(100.0, 5), (30.0, 5)] {
         if let Err(e) = inv.set(i, pct) {
             eprintln!("{}: {e}", inv.controls[i].id);
@@ -348,10 +384,16 @@ fn identify(inv: &Inv, i: usize) -> i32 {
             println!("    {}", f0(inv.rpm(i, &rpms), " rpm"));
         }
     }
-    // Never leave a fan at the low step: back to what it read before, or full.
-    let back = before.unwrap_or(100.0);
-    let _ = inv.set(i, back);
-    println!("{} back to {back:.0}%", inv.controls[i].id);
+    // Never leave a fan at the low step: back to whoever drove it before, or full.
+    if let Err(e) = inv.restore(i, before) {
+        eprintln!("{}: {e}", inv.controls[i].id);
+        return 1;
+    }
+    let back = match before {
+        Before::Duty(d) => format!("{d:.0}%"),
+        _ => "automatic control".into(),
+    };
+    println!("{} back to {back}", inv.controls[i].id);
     0
 }
 
@@ -715,4 +757,29 @@ fn main() {
         }
     };
     std::process::exit(rc);
+}
+
+#[cfg(test)]
+mod identify_tests {
+    use super::*;
+
+    #[test]
+    fn automatic_fan_goes_back_to_automatic() {
+        let fans = fake::Fans::new("identify-auto", &[5]);
+        let inv = fans.inv();
+        let before = inv.before(0, None);
+        inv.set(0, 30.0).unwrap();
+        inv.restore(0, before).unwrap();
+        assert_eq!(fans.enable(1), "5");
+    }
+
+    #[test]
+    fn fixed_fan_goes_back_to_its_duty() {
+        let fans = fake::Fans::new("identify-fixed", &[1]);
+        let inv = fans.inv();
+        let before = inv.before(0, None);
+        inv.set(0, 30.0).unwrap();
+        inv.restore(0, before).unwrap();
+        assert_eq!((fans.enable(1), fans.duty(1)), ("1".into(), "128".into()));
+    }
 }

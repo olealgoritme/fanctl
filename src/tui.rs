@@ -2,7 +2,7 @@
 //! keys to set duties, hand fans back to their hardware, find a fan, and stop or start the curve
 //! daemon.
 
-use super::{Inv, Kind};
+use super::{Before, Inv, Kind};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::backend::CrosstermBackend;
@@ -134,7 +134,8 @@ struct App {
     daemon: bool,
     root: bool,
     note: Option<(String, Color, Instant)>,
-    identify: Option<(usize, Instant, f64)>,
+    /// Control, start, and what to go back to (None: the service's curve).
+    identify: Option<(usize, Instant, Option<Before>)>,
     /// Duties the service published (super::STATE), and whether each is a manual one.
     svc: HashMap<String, (f64, bool)>,
     /// Per control, read once a second: rpm, the duty the hardware reports, pwmN_enable.
@@ -250,7 +251,13 @@ impl App {
             if s >= 8.0 {
                 self.identify = None;
                 // A fan the curves ran goes back to them; a manual one to its value.
-                let r = if back < 0.0 { self.auto(i) } else { self.write(i, back) };
+                let r = match back {
+                    None => self.auto(i),
+                    Some(Before::Duty(d)) => self.write(i, d),
+                    Some(b) => self.inv.restore(i, b).map(|()| {
+                        self.set.remove(&i);
+                    }),
+                };
                 let id = self.inv.controls[i].id.clone();
                 match r {
                     Ok(()) => self.say(format!("{id}: back"), GREEN),
@@ -460,8 +467,14 @@ impl App {
             KeyCode::Char('i') => {
                 let v = self.visible();
                 if let Some(&i) = v.get(self.sel) {
-                    // back < 0: the curve had it, hand it back with auto afterwards.
-                    let back = if !self.daemon || self.held(i) { self.pct(i).unwrap_or(100.0) } else { -1.0 };
+                    // None: the curve had it, hand it back with auto afterwards.
+                    let back = if !self.daemon {
+                        Some(self.inv.before(i, self.set.get(&i).copied()))
+                    } else if self.held(i) {
+                        Some(Before::Duty(self.pct(i).unwrap_or(100.0)))
+                    } else {
+                        None
+                    };
                     if self.identify.is_none() && self.may_write() && self.write(i, 100.0).is_ok() {
                         self.identify = Some((i, Instant::now(), back));
                         self.say(format!("{}: 100% then 30% — listen / look", self.inv.controls[i].id), CYAN);
@@ -767,12 +780,10 @@ mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
 
-    /// `cargo test -- --ignored --nocapture render`: one frame of this machine, as text.
-    #[test]
-    #[ignore]
-    fn render() {
-        let mut app = App {
-            inv: Inv::scan_with(true, true),
+    /// A live view on these controls, with no service and no real hardware.
+    fn app(inv: Inv) -> App {
+        App {
+            inv,
             sel: 0,
             all: false,
             rows: Vec::new(),
@@ -783,16 +794,39 @@ mod tests {
             has_cool: false,
             has_gpu: false,
             set: HashMap::new(),
-            daemon: daemon_active(),
-            root: false,
+            daemon: false,
+            root: true,
             note: None,
             identify: None,
             svc: HashMap::new(),
             hw: Vec::new(),
             pending: None,
             sender: None,
-            tick: 0,
-        };
+            tick: 1,
+        }
+    }
+
+    #[test]
+    fn identify_hands_an_automatic_fan_back() {
+        let fans = crate::fake::Fans::new("tui-identify", &[5]);
+        let mut a = app(fans.inv());
+        a.refresh();
+        a.key(KeyCode::Char('i'), KeyModifiers::NONE);
+        assert_eq!(fans.enable(1), "1");
+        let (i, t0, back) = a.identify.unwrap();
+        a.identify = Some((i, t0 - Duration::from_secs(9), back));
+        a.refresh();
+        assert_eq!(fans.enable(1), "5");
+    }
+
+    /// `cargo test -- --ignored --nocapture render`: one frame of this machine, as text.
+    #[test]
+    #[ignore]
+    fn render() {
+        let mut app = app(Inv::scan_with(true, true));
+        app.daemon = daemon_active();
+        app.root = false;
+        app.tick = 0;
         for _ in 0..30 {
             app.refresh();
         }
